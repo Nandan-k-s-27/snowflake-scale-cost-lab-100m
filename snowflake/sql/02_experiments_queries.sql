@@ -9,6 +9,7 @@
 --   suspend & resume the warehouse before timing a cold micro-partition scan.
 -- ============================================================================
 
+ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 3600;
 USE DATABASE SCALE_LAB_DB;
 USE SCHEMA LAB;
 ALTER SESSION SET USE_CACHED_RESULT = FALSE;
@@ -51,8 +52,8 @@ SELECT SYSTEM$CLUSTERING_INFORMATION('FCT_EVENTS_CLUSTERED',   '(EVENT_DATE, TEN
 -- ----------------------------------------------------------------------------
 -- Experiment 2: 10,000 Small Files vs 100 Compacted Files COPY INTO
 -- Upload files first via SnowSQL:
---   PUT file://data/small_files/*.parquet @STG_10K_SMALL_FILES AUTO_COMPRESS=FALSE PARALLEL=8;
---   PUT file://data/compacted/*.parquet   @STG_100_COMPACTED   AUTO_COMPRESS=FALSE PARALLEL=8;
+--   PUT file://<absolute-run-path>/data/small_files/*.parquet @STG_10K_SMALL_FILES AUTO_COMPRESS=FALSE PARALLEL=8;
+--   PUT file://<absolute-run-path>/data/compacted/*.parquet   @STG_100_COMPACTED   AUTO_COMPRESS=FALSE PARALLEL=8;
 -- ----------------------------------------------------------------------------
 ALTER SESSION SET QUERY_TAG = 'lab_exp2_copy_10k_small';
 COPY INTO FCT_FROM_SMALL_FILES
@@ -67,7 +68,7 @@ FILE_FORMAT = (FORMAT_NAME = 'PARQUET_ZSTD_FF')
 MATCH_BY_COLUMN_NAME = CASE_INSENSITIVE;
 
 -- Parity check: row counts and revenue sums must match identically
-SELECT 'small' AS VARIANT, COUNT(*) AS ROWS, SUM(REVENUE_MICROS) AS SUM_REV FROM FCT_FROM_SMALL_FILES
+SELECT 'small' AS VARIANT, COUNT(*) AS ROW_COUNT, SUM(REVENUE_MICROS) AS SUM_REV FROM FCT_FROM_SMALL_FILES
 UNION ALL
 SELECT 'compacted', COUNT(*), SUM(REVENUE_MICROS) FROM FCT_FROM_COMPACTED;
 
@@ -118,7 +119,7 @@ ORDER BY 2 DESC, 1;
 USE WAREHOUSE LAB_SMALL_WH;
 
 ALTER SESSION SET QUERY_TAG = 'lab_exp5_skew_naive';
-CREATE OR REPLACE TEMP TABLE EXP5_NAIVE_OUT AS
+CREATE TEMP TABLE EXP5_NAIVE_OUT AS
 WITH ranked AS (
     SELECT
         f.TENANT_ID,
@@ -141,7 +142,7 @@ INNER JOIN DIM_TENANTS AS d
 WHERE r.RN <= 3;
 
 ALTER SESSION SET QUERY_TAG = 'lab_exp5_skew_topk_salted';
-CREATE OR REPLACE TEMP TABLE EXP5_SALTED_OUT AS
+CREATE TEMP TABLE EXP5_SALTED_OUT AS
 WITH salted_topk AS (
     SELECT
         TENANT_ID,
@@ -211,3 +212,5 @@ ORDER BY START_TIME DESC;
 -- FROM SNOWFLAKE.ACCOUNT_USAGE.AUTOMATIC_CLUSTERING_HISTORY
 -- WHERE START_TIME >= DATEADD('day', -7, CURRENT_TIMESTAMP())
 -- GROUP BY 1;
+
+ALTER SESSION UNSET QUERY_TAG, USE_CACHED_RESULT, STATEMENT_TIMEOUT_IN_SECONDS;

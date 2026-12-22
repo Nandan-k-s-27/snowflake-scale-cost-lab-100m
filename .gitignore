@@ -8,3 +8,7 @@ data/
 *.duckdb.wal
 logs/
 .env
+runs/
+build/
+dist/
+*.egg-info/

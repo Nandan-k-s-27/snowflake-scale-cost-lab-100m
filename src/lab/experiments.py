@@ -15,6 +15,8 @@ from typing import Any
 import duckdb
 import pyarrow.parquet as pq
 
+from lab.paths import sql_path
+
 from lab.snowflake_billing import (
     build_realistic_24h_schedule,
     compute_run_credits,
@@ -38,7 +40,7 @@ def _configure_conn(conn: duckdb.DuckDBPyConnection, temp_dir: Path, threads: in
     conn.execute("SET memory_limit='450MB';")
     conn.execute(f"SET threads={threads};")
     conn.execute("SET preserve_insertion_order=false;")
-    conn.execute(f"SET temp_directory='{temp_dir.as_posix()}';")
+    conn.execute(f"SET temp_directory='{sql_path(temp_dir)}';")
 
 
 def _require_parquet_files(parquet_dir: Path, label: str) -> list[Path]:
@@ -197,7 +199,7 @@ def _parquet_footer_overhead(parquet_dir: Path) -> dict[str, Any]:
     """
     files = _require_parquet_files(parquet_dir, parquet_dir.name)
     disk_bytes = sum(pf_path.stat().st_size for pf_path in files)
-    glob_path = (parquet_dir / "*.parquet").as_posix()
+    glob_path = sql_path((parquet_dir / "*.parquet"))
     conn = duckdb.connect(":memory:")
     try:
         conn.execute("SET threads=4;")
@@ -237,8 +239,8 @@ def run_exp1_clustering(data_dir: Path) -> tuple[list[BenchmarkRow], dict[str, A
     clust_dir = data_dir / "clustered"
     _require_parquet_files(unclust_dir, "unclustered")
     _require_parquet_files(clust_dir, "clustered")
-    unclustered_glob = (unclust_dir / "*.parquet").as_posix()
-    clustered_glob = (clust_dir / "*.parquet").as_posix()
+    unclustered_glob = sql_path((unclust_dir / "*.parquet"))
+    clustered_glob = sql_path((clust_dir / "*.parquet"))
     temp_dir = data_dir / "tmp_spill"
 
     query_tpl = """
@@ -308,7 +310,7 @@ def run_exp1_clustering(data_dir: Path) -> tuple[list[BenchmarkRow], dict[str, A
             credits_per_run=compute_run_credits(clust_sec, "SMALL"),
             notes=(
                 f"{clust_stats['scanned_row_groups']}/{clust_stats['total_row_groups']} row groups "
-                f"({pruned_pct}% pruned; {round(naive_sec / max(0.0001, clust_sec), 2)}x faster)"
+                f"({pruned_pct}% pruned; {round(naive_sec / max(0.0001, clust_sec), 2)}x speed ratio)"
             ),
         ),
     ]
@@ -344,13 +346,13 @@ def run_exp2_compaction(data_dir: Path) -> tuple[list[BenchmarkRow], dict[str, A
 
         t0 = time.perf_counter()
         r_small = conn.execute(
-            f"SELECT COUNT(*), SUM(revenue_micros) FROM read_parquet('{(small_dir / '*.parquet').as_posix()}')"
+            f"SELECT COUNT(*), SUM(revenue_micros) FROM read_parquet('{sql_path((small_dir / '*.parquet'))}')"
         ).fetchone()
         small_sec = round(time.perf_counter() - t0, 4)
 
         t1 = time.perf_counter()
         r_comp = conn.execute(
-            f"SELECT COUNT(*), SUM(revenue_micros) FROM read_parquet('{(compacted_dir / '*.parquet').as_posix()}')"
+            f"SELECT COUNT(*), SUM(revenue_micros) FROM read_parquet('{sql_path((compacted_dir / '*.parquet'))}')"
         ).fetchone()
         comp_sec = round(time.perf_counter() - t1, 4)
     finally:
@@ -380,7 +382,7 @@ def run_exp2_compaction(data_dir: Path) -> tuple[list[BenchmarkRow], dict[str, A
             credits_per_run=compute_run_credits(comp_sec, "SMALL"),
             notes=(
                 f"avg {comp_oh['avg_file_size_kb'] / 1024.0:,.2f} MB/file; "
-                f"{comp_oh['metadata_overhead_pct']}% overhead ({speedup}x faster)"
+                f"{comp_oh['metadata_overhead_pct']}% overhead ({speedup}x speed ratio)"
             ),
         ),
     ]
@@ -398,7 +400,7 @@ def run_exp3_warehouse_concurrency(data_dir: Path) -> tuple[list[BenchmarkRow], 
     """Experiment 3: 1 X-Large warehouse (16 cr/hr) vs 4 concurrent Smalls (8 cr/hr peak)."""
     clust_dir = data_dir / "clustered"
     _require_parquet_files(clust_dir, "clustered")
-    clustered_glob = (clust_dir / "*.parquet").as_posix()
+    clustered_glob = sql_path((clust_dir / "*.parquet"))
     temp_dir = data_dir / "tmp_spill"
 
     base_date = dt.date(2026, 9, 1)
@@ -578,8 +580,8 @@ def run_exp5_data_skew(data_dir: Path) -> tuple[list[BenchmarkRow], dict[str, An
     if not dim_path.exists():
         raise FileNotFoundError(f"Missing dimension table: {dim_path}")
 
-    clustered_glob = (clust_dir / "*.parquet").as_posix()
-    dim_posix = dim_path.as_posix()
+    clustered_glob = sql_path((clust_dir / "*.parquet"))
+    dim_posix = sql_path(dim_path)
     temp_dir = data_dir / "tmp_spill"
     projected_cols = ("tenant_id", "event_id", "revenue_micros")
     scan_bytes = _parquet_pruning_stats(clust_dir, 0, 89, target_tenant=None, projected_columns=projected_cols)[
@@ -723,7 +725,7 @@ def run_exp5_data_skew(data_dir: Path) -> tuple[list[BenchmarkRow], dict[str, An
 
     rows = [
         BenchmarkRow(
-            experiment="Exp 5: 40% Skew Top-K Window",
+            experiment="Exp 5: Tenant Skew Top-K Window",
             variant="Naive PARTITION BY tenant_id Sort",
             bytes_scanned=scan_bytes,
             wall_time_sec=naive_sec,
@@ -734,24 +736,24 @@ def run_exp5_data_skew(data_dir: Path) -> tuple[list[BenchmarkRow], dict[str, An
             ),
         ),
         BenchmarkRow(
-            experiment="Exp 5: 40% Skew Top-K Window",
+            experiment="Exp 5: Tenant Skew Top-K Window",
             variant="Bounded Top-K Heap + Post-Join",
             bytes_scanned=scan_bytes,
             wall_time_sec=heap_sec,
             credits_per_run=compute_run_credits(heap_sec, "SMALL"),
             notes=(
-                f"O(N log K) Top-3 heap ({heap_speedup}x faster); "
+                f"O(N log K) Top-3 heap ({heap_speedup}x speed ratio); "
                 f"spill={heap_spill_mb:,.2f} MB; {len(heap_res):,}/{len(naive_res):,} exact parity"
             ),
         ),
         BenchmarkRow(
-            experiment="Exp 5: 40% Skew Top-K Window",
+            experiment="Exp 5: Tenant Skew Top-K Window",
             variant="Salted 32-Way Two-Stage Top-K",
             bytes_scanned=scan_bytes,
             wall_time_sec=salted_sec,
             credits_per_run=compute_run_credits(salted_sec, "SMALL"),
             notes=(
-                f"32 salt buckets for MPP skew ({salted_speedup}x faster); "
+                f"32 salt buckets for MPP skew ({salted_speedup}x speed ratio); "
                 f"spill={salted_spill_mb:,.2f} MB; {len(salted_res):,}/{len(naive_res):,} exact parity"
             ),
         ),

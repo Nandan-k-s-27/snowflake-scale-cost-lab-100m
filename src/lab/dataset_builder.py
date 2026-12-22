@@ -9,7 +9,6 @@ Builds all physical dataset layouts required to measure rather than assert:
 
 from __future__ import annotations
 
-import shutil
 import time
 from pathlib import Path
 from typing import Any
@@ -19,13 +18,15 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from lab.paths import sql_path
+
 
 def _configure_duckdb(conn: duckdb.DuckDBPyConnection, temp_dir: Path) -> None:
     temp_dir.mkdir(parents=True, exist_ok=True)
     conn.execute("SET memory_limit='450MB';")
     conn.execute("SET threads=4;")
     conn.execute("SET preserve_insertion_order=false;")
-    conn.execute(f"SET temp_directory='{temp_dir.as_posix()}';")
+    conn.execute(f"SET temp_directory='{sql_path(temp_dir)}';")
 
 
 def _balanced_sizes(total: int, buckets: int) -> list[int]:
@@ -44,7 +45,7 @@ def _parquet_total_rows(parquet_dir: Path) -> int:
     conn = duckdb.connect(":memory:")
     try:
         conn.execute("SET threads=4;")
-        glob_path = (parquet_dir / "*.parquet").as_posix()
+        glob_path = sql_path((parquet_dir / "*.parquet"))
         val = conn.execute(f"SELECT COALESCE(SUM(num_rows), 0) FROM parquet_file_metadata('{glob_path}')").fetchone()[0]
         return int(val)
     finally:
@@ -71,13 +72,13 @@ def build_unclustered_and_clustered(
     if total_rows < 1:
         raise ValueError(f"total_rows must be >= 1, got {total_rows}")
 
+    if (data_dir / "dim_tenants.parquet").exists():
+        raise FileExistsError("Use a fresh directory for the clustering build")
     unclustered_dir = data_dir / "unclustered"
     clustered_dir = data_dir / "clustered"
     temp_dir = data_dir / "tmp_spill"
     for d in (unclustered_dir, clustered_dir):
-        if d.exists():
-            shutil.rmtree(d)
-        d.mkdir(parents=True, exist_ok=True)
+        d.mkdir(parents=True, exist_ok=False)
 
     conn = duckdb.connect(":memory:")
     try:
@@ -106,7 +107,7 @@ def build_unclustered_and_clustered(
                         CAST(10 + (hash(range * 29) % 1990) AS SMALLINT) AS latency_ms,
                         1000 + CAST((hash(range * 53) % 499000) AS BIGINT) AS revenue_micros
                     FROM range({start_id}, {end_id})
-                ) TO '{out_file.as_posix()}'
+                ) TO '{sql_path(out_file)}'
                 (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 500000);
                 """
             )
@@ -118,7 +119,7 @@ def build_unclustered_and_clustered(
         t1 = time.perf_counter()
         date_buckets = 18
         days_per_bucket = 90 // date_buckets
-        unclustered_glob = (unclustered_dir / "*.parquet").as_posix()
+        unclustered_glob = sql_path((unclustered_dir / "*.parquet"))
         written_cluster_files = 0
         for b_idx in range(date_buckets):
             d_start = b_idx * days_per_bucket
@@ -139,7 +140,7 @@ def build_unclustered_and_clustered(
                     WHERE date_diff('day', DATE '2026-09-01', event_date) >= {d_start}
                       AND date_diff('day', DATE '2026-09-01', event_date) < {d_end}
                     ORDER BY event_date, tenant_id
-                ) TO '{out_file.as_posix()}'
+                ) TO '{sql_path(out_file)}'
                 (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 500000);
                 """
             )
@@ -159,7 +160,7 @@ def build_unclustered_and_clustered(
                     'Tenant_' || lpad(CAST(range AS VARCHAR), 3, '0') AS tenant_name,
                     CASE WHEN range = 1 THEN 'enterprise_whale' ELSE 'standard' END AS tier
                 FROM range(1, 501)
-            ) TO '{dim_path.as_posix()}' (FORMAT PARQUET);
+            ) TO '{sql_path(dim_path)}' (FORMAT PARQUET);
             """
         )
     finally:
@@ -213,9 +214,7 @@ def build_small_files_vs_compacted(
     small_dir = data_dir / "small_files"
     compacted_dir = data_dir / "compacted"
     for d in (small_dir, compacted_dir):
-        if d.exists():
-            shutil.rmtree(d)
-        d.mkdir(parents=True, exist_ok=True)
+        d.mkdir(parents=True, exist_ok=False)
 
     # Guarantee batch_small_sizes[i] <= batch_row_sizes[i] mathematically:
     # Since small_file_count <= total_rows, base_sf <= base_rows; assign remainder
